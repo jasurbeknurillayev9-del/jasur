@@ -1360,27 +1360,42 @@ def save_group_share_by_id(message: types.Message, gid: int):
 
 
 def save_student_name_only(message: types.Message, owner_id: int, group_name: str):
-    uid = message.from_user.id
-    name = (message.text or "").strip()
+    uid = message.from_user.id if message.from_user else 0
+    name = " ".join((message.text or "").split())
     if not name or detect_menu_key(name):
         bot.send_message(message.chat.id, "❌ Bekor qilindi.", reply_markup=main_menu(uid))
         return
-    with get_conn() as conn:
-        conn.execute(
-            """
-            INSERT INTO students (owner_id, group_name, full_name, parent_phone)
-            VALUES (?, ?, ?, '')
-            ON CONFLICT(owner_id, group_name, full_name) DO NOTHING
-            """,
-            (owner_id, group_name, name),
+    try:
+        with get_conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO students (owner_id, group_name, full_name, parent_phone)
+                VALUES (?, ?, ?, '')
+                ON CONFLICT(owner_id, group_name, full_name) DO NOTHING
+                """,
+                (owner_id, group_name, name),
+            )
+            conn.commit()
+        if cur.rowcount == 0:
+            bot.send_message(
+                message.chat.id,
+                f"⚠️ <b>{name}</b> ({group_name}) guruhida allaqachon bor.",
+                reply_markup=main_menu(uid),
+            )
+            return
+        bot.send_message(
+            message.chat.id,
+            f"✅ Qo'shildi: <b>{name}</b> ({group_name})\n"
+            f"📞 Ota-ona raqamini <b>Ota-onalar raqami</b> menyusidan kiritishingiz mumkin.",
+            reply_markup=main_menu(uid),
         )
-        conn.commit()
-    bot.send_message(
-        message.chat.id,
-        f"✅ Qo'shildi: <b>{name}</b> ({group_name})\n"
-        f"📞 Ota-ona raqamini <b>Ota-onalar raqami</b> menyusidan kiritishingiz mumkin.",
-        reply_markup=main_menu(uid),
-    )
+    except Exception as e:
+        logger.exception("save_student_name_only xatosi: %s", e)
+        bot.send_message(
+            message.chat.id,
+            f"❌ Saqlashda xatolik: <code>{e}</code>",
+            reply_markup=main_menu(uid),
+        )
 
 
 def save_parent_phone_for_student(message: types.Message, student_id: int):
@@ -1495,4 +1510,3 @@ def run_bot():
 
 if __name__ == "__main__":
     run_bot()
-    
