@@ -385,3 +385,99 @@ def reminder_kb(slot: str, uid: int):
     kb.add(
         types.InlineKeyboardButton(t(uid, "yes"), callback_data=f"rem:{slot}:Ha"),
         types.InlineKeyboardButton(t(uid, "no"), callback_data=f"rem:{slot}:Yoq"),
+    )
+    return kb
+
+
+@bot.message_handler(commands=["start"])
+def cmd_start(message):
+    uid = message.from_user.id
+    role = ensure_role_on_start(uid)
+    register_subscriber(message.chat.id)
+    user_states.pop(uid, None)
+    bot.send_message(
+        message.chat.id,
+        f"{t(uid, 'welcome')}\nRole: <b>{role}</b>",
+        parse_mode="HTML",
+        reply_markup=main_menu(uid),
+    )
+
+
+@bot.message_handler(func=lambda m: is_any(m.text or "", "cancel") or is_any(m.text or "", "back"))
+def back_or_cancel(message):
+    uid = message.from_user.id
+    user_states.pop(uid, None)
+    bot.send_message(message.chat.id, t(uid, "main_menu"), reply_markup=main_menu(uid))
+
+
+@bot.message_handler(func=lambda m: is_any(m.text or "", "groups"))
+def open_groups(message):
+    uid = message.from_user.id
+    bot.send_message(message.chat.id, t(uid, "groups_panel"), reply_markup=groups_menu(uid))
+
+
+@bot.message_handler(func=lambda m: is_any(m.text or "", "add_group"))
+def ask_add_group(message):
+    uid = message.from_user.id
+    user_states[uid] = {"step": "add_group"}
+    bot.send_message(message.chat.id, "Guruh nomi:")
+
+
+@bot.message_handler(func=lambda m: user_states.get(m.from_user.id, {}).get("step") == "add_group")
+def save_group(message):
+    uid = message.from_user.id
+    user_states.pop(uid, None)
+    name = (message.text or "").strip()
+    if not name:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO groups (name, created_at) VALUES (?, ?)", (name, datetime.now(TZ).strftime("%Y-%m-%d %H:%M")))
+        gid = cur.lastrowid
+        cur.execute("INSERT OR IGNORE INTO group_schedules (group_id, days) VALUES (?, 'Mon,Tue,Wed,Thu,Fri,Sat')", (gid,))
+        conn.commit()
+        bot.send_message(message.chat.id, f"✅ {name}", reply_markup=groups_menu(uid))
+    except sqlite3.IntegrityError:
+        bot.send_message(message.chat.id, "⚠️ Duplicate", reply_markup=groups_menu(uid))
+    finally:
+        conn.close()
+
+
+@bot.message_handler(func=lambda m: is_any(m.text or "", "list_groups"))
+def list_groups(message):
+    uid = message.from_user.id
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute(
+        "SELECT g.name, COUNT(s.id) FROM groups g LEFT JOIN students s ON s.group_id = g.id GROUP BY g.id ORDER BY g.name"
+    )
+    rows = cur.fetchall()
+    conn.close()
+    text = "\n".join(f"• {n} — {c}" for n, c in rows) if rows else t(uid, "no_records")
+    bot.send_message(message.chat.id, text, reply_markup=groups_menu(uid))
+
+
+@bot.message_handler(func=lambda m: is_any(m.text or "", "add_student"))
+def ask_add_student(message):
+    uid = message.from_user.id
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT id, name FROM groups ORDER BY name")
+    groups = cur.fetchall()
+    conn.close()
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    for gid, name in groups:
+        kb.add(types.InlineKeyboardButton(name, callback_data=f"add_stu_grp:{gid}"))
+    bot.send_message(message.chat.id, t(uid, "groups"), reply_markup=kb)
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("add_stu_grp:"))
+def on_add_stu_grp(call):
+    gid = int(call.data.split(":")[1])
+    user_states[call.from_user.id] = {"step": "add_student", "gid": gid}
+    bot.answer_callback_query(call.id)
+    bot.send_message(call.message.chat.id, t(call.from_user.id, "ask_new_name"))
+
+
+@
