@@ -51,7 +51,7 @@ def status_keyboard():
     kb = types.InlineKeyboardMarkup()
     kb.row(
         types.InlineKeyboardButton("✅ Keldi", callback_data="st:Keldi"),
-        types.InlineKeyboardButton("⏰ Kechikdi", callback_data="st:Kelmadi"),
+        types.InlineKeyboardButton("❌ Kelmadi", callback_data="st:Kelmadi"),
         types.InlineKeyboardButton("📄 Sababli", callback_data="st:Sababli"),
     )
     return kb
