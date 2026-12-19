@@ -5,7 +5,7 @@ from datetime import datetime
 import telebot
 from telebot import types
 
-os.environ.get("9189866914:AAExuCAlbuAX1lWklKn7v1Yo3z47a0XM41E")
+TOKEN=os.environ.get("9189866914:AAExuCAlbuAX1lWklKn7v1Yo3z47a0XM41E")
 bot = telebot.TeleBot(TOKEN)
 
 DB_PATH = "davomat.db"
