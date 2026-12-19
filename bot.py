@@ -5,7 +5,6 @@ import os
 import sqlite3
 import sys
 import tempfile
-import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -20,7 +19,7 @@ logging.basicConfig(
 logger = logging.getLogger("davomatbot")
 
 BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
-DB_PATH = (os.getenv("DB_PATH") or "/app/data/davomat.db").strip()
+DB_PATH = (os.getenv("DB_PATH") or "/data/davomat.db").strip()
 TZ_OFFSET_HOURS = int((os.getenv("TZ_OFFSET") or "5").strip())
 TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
 
@@ -55,7 +54,6 @@ TEXTS = {
         "st_present": "✅ Keldi",
         "st_absent": "❌ Kelmadi",
         "st_excused": "📝 Sababli",
-        "st_late": "⏰ Kechikdi",
     },
     "en": {
         "welcome": "Welcome to the bot! Choose a language:",
@@ -70,7 +68,6 @@ TEXTS = {
         "st_present": "✅ Present",
         "st_absent": "❌ Absent",
         "st_excused": "📝 Excused",
-        "st_late": "⏰ Late",
     },
     "ru": {
         "welcome": "Добро пожаловать в бот! Выберите язык:",
@@ -85,7 +82,6 @@ TEXTS = {
         "st_present": "✅ Был",
         "st_absent": "❌ Не был",
         "st_excused": "📝 Уважительная",
-        "st_late": "⏰ Опоздал",
     },
     "kk": {
         "welcome": "Ботқа қош келдіңіз! Тілді таңдаңыз:",
@@ -100,9 +96,10 @@ TEXTS = {
         "st_present": "✅ Келді",
         "st_absent": "❌ Келмеді",
         "st_excused": "📝 Себепті",
-        "st_late": "⏰ Кешікті",
     },
 }
+
+ALL_KEYS = ("menu_groups", "menu_att", "menu_stats", "menu_parents", "menu_settings", "menu_excel", "menu_backup")
 
 
 def now_tz() -> datetime:
@@ -115,6 +112,56 @@ def get_conn() -> sqlite3.Connection:
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA foreign_keys=ON;")
     return conn
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {row["name"] for row in rows}
+
+
+def ensure_schema_compat(conn: sqlite3.Connection):
+    stamp = now_tz().strftime("%Y%m%d_%H%M%S")
+
+    users_cols = _table_columns(conn, "users")
+    if users_cols and "lang" not in users_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'uz'")
+
+    students_cols = _table_columns(conn, "students")
+    if students_cols and "group_name" not in students_cols:
+        backup_tbl = f"students_old_{stamp}"
+        logger.warning("Eski students sxemasi -> %s", backup_tbl)
+        conn.execute(f"ALTER TABLE students RENAME TO {backup_tbl}")
+        conn.execute(
+            """
+            CREATE TABLE students (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_name TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                parent_phone TEXT DEFAULT '',
+                UNIQUE(group_name, full_name)
+            )
+            """
+        )
+    elif students_cols and "parent_phone" not in students_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN parent_phone TEXT DEFAULT ''")
+
+    att_cols = _table_columns(conn, "attendance")
+    if att_cols and "student_id" not in att_cols:
+        backup_tbl = f"attendance_old_{stamp}"
+        logger.warning("Eski attendance sxemasi -> %s", backup_tbl)
+        conn.execute(f"ALTER TABLE attendance RENAME TO {backup_tbl}")
+        conn.execute(
+            """
+            CREATE TABLE attendance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_name TEXT NOT NULL,
+                student_id INTEGER NOT NULL,
+                att_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                UNIQUE(student_id, att_date)
+            )
+            """
+        )
 
 
 def init_db():
@@ -144,16 +191,12 @@ def init_db():
                 group_name TEXT NOT NULL,
                 student_id INTEGER NOT NULL,
                 att_date TEXT NOT NULL,
-                status TEXT NOT NULL, -- present | absent | excused | late
+                status TEXT NOT NULL,
                 UNIQUE(student_id, att_date)
             );
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            INSERT OR IGNORE INTO settings (key, value) VALUES ('risk_threshold', '2');
             """
         )
+        ensure_schema_compat(conn)
         conn.commit()
 
 
@@ -203,6 +246,16 @@ def t(user_id: int, key: str) -> str:
     return TEXTS.get(get_lang(user_id), TEXTS["uz"]).get(key, key)
 
 
+def detect_menu_key(text: str | None) -> str | None:
+    if not text:
+        return None
+    clean = text.strip()
+    for key in ALL_KEYS:
+        if any(lang_pack[key] == clean for lang_pack in TEXTS.values()):
+            return key
+    return None
+
+
 def lang_kb() -> types.InlineKeyboardMarkup:
     kb = types.InlineKeyboardMarkup(row_width=2)
     kb.add(
@@ -224,24 +277,14 @@ def main_menu(user_id: int) -> types.ReplyKeyboardMarkup:
 
 
 def status_label(user_id: int, st: str) -> str:
-    mapping = {
-        "present": "st_present",
-        "absent": "st_absent",
-        "excused": "st_excused",
-        "late": "st_late",
-    }
-    return t(user_id, mapping.get(st, "st_present"))
+    return t(user_id, {"present": "st_present", "absent": "st_absent", "excused": "st_excused"}.get(st, "st_present"))
 
 
-@bot.message_handler(commands=["start"])
+@bot.message_handler(commands=["start", "lang"])
 def cmd_start(message: types.Message):
     track_user(message)
     uid = message.from_user.id
-    bot.send_message(
-        message.chat.id,
-        f"👋 <b>{t(uid, 'welcome')}</b>",
-        reply_markup=lang_kb(),
-    )
+    bot.send_message(message.chat.id, f"👋 <b>{t(uid, 'welcome')}</b>", reply_markup=lang_kb())
 
 
 @bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("lang:"))
@@ -254,10 +297,7 @@ def cb_lang(call: types.CallbackQuery):
     bot.send_message(call.message.chat.id, "👇", reply_markup=main_menu(uid))
 
 
-# GURUHLAR VA ODAM QO'SHISH
-@bot.message_handler(func=lambda m: m.text in [v["menu_groups"] for v in TEXTS.values()])
-def menu_groups(message: types.Message):
-    track_user(message)
+def handle_groups(message: types.Message):
     with get_conn() as conn:
         groups = conn.execute(
             """
@@ -279,61 +319,7 @@ def menu_groups(message: types.Message):
     bot.send_message(message.chat.id, text, reply_markup=kb)
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "grp_add")
-def cb_grp_add(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    msg = bot.send_message(call.message.chat.id, "Guruh nomini kiriting:")
-    bot.register_next_step_handler(msg, save_group)
-
-
-def save_group(message: types.Message):
-    name = (message.text or "").strip()
-    uid = message.from_user.id
-    if not name:
-        return
-    with get_conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO groups_tbl (name) VALUES (?)", (name,))
-        conn.commit()
-    bot.send_message(message.chat.id, f"✅ Guruh qo'shildi: <b>{name}</b>", reply_markup=main_menu(uid))
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "std_add")
-def cb_std_add(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    msg = bot.send_message(
-        call.message.chat.id,
-        "Format: <code>Guruh | Ism Familiya | +998901234567</code>",
-    )
-    bot.register_next_step_handler(msg, save_student)
-
-
-def save_student(message: types.Message):
-    uid = message.from_user.id
-    parts = [p.strip() for p in (message.text or "").split("|")]
-    if len(parts) < 2:
-        bot.send_message(message.chat.id, "❌ Format: <code>Guruh | Ism Familiya | +998...</code>", reply_markup=main_menu(uid))
-        return
-    grp, name = parts[0], parts[1]
-    phone = parts[2] if len(parts) >= 3 else ""
-    with get_conn() as conn:
-        conn.execute("INSERT OR IGNORE INTO groups_tbl (name) VALUES (?)", (grp,))
-        conn.execute(
-            """
-            INSERT INTO students (group_name, full_name, parent_phone)
-            VALUES (?, ?, ?)
-            ON CONFLICT(group_name, full_name) DO UPDATE SET
-                parent_phone=CASE WHEN excluded.parent_phone != '' THEN excluded.parent_phone ELSE students.parent_phone END
-            """,
-            (grp, name, phone),
-        )
-        conn.commit()
-    bot.send_message(message.chat.id, f"✅ Qo'shildi: <b>{name}</b> ({grp})", reply_markup=main_menu(uid))
-
-
-# DAVOMAT: KELDI / KELMADI / SABABLI
-@bot.message_handler(func=lambda m: m.text in [v["menu_att"] for v in TEXTS.values()])
-def menu_attendance(message: types.Message):
-    track_user(message)
+def handle_attendance(message: types.Message):
     with get_conn() as conn:
         groups = conn.execute("SELECT id, name FROM groups_tbl ORDER BY name").fetchall()
     if not groups:
@@ -345,62 +331,49 @@ def menu_attendance(message: types.Message):
     bot.send_message(message.chat.id, "Guruhni tanlang:", reply_markup=kb)
 
 
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("att_g:"))
-def cb_att_group(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    gid = int(call.data.split(":", 1)[1])
-    uid = call.from_user.id
-    today = now_tz().strftime("%Y-%m-%d")
+def handle_stats(message: types.Message):
     with get_conn() as conn:
-        g = conn.execute("SELECT name FROM groups_tbl WHERE id=?", (gid,)).fetchone()
-        if not g:
-            return
-        students = conn.execute(
-            "SELECT id, full_name FROM students WHERE group_name=? ORDER BY full_name", (g["name"],)
-        ).fetchall()
-    if not students:
-        bot.send_message(call.message.chat.id, f"<b>{g['name']}</b> guruhida odam yo'q.")
-        return
-    for s in students[:30]:
-        kb = types.InlineKeyboardMarkup(row_width=3)
-        kb.add(
-            types.InlineKeyboardButton(t(uid, "st_present"), callback_data=f"mk:{s['id']}:present:{today}"),
-            types.InlineKeyboardButton(t(uid, "st_absent"), callback_data=f"mk:{s['id']}:absent:{today}"),
-            types.InlineKeyboardButton(t(uid, "st_excused"), callback_data=f"mk:{s['id']}:excused:{today}"),
-        )
-        bot.send_message(call.message.chat.id, f"<b>{s['full_name']}</b> ({g['name']}, {today})", reply_markup=kb)
-
-
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("mk:"))
-def cb_mark(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    _, sid_str, st, dt = call.data.split(":", 3)
-    sid = int(sid_str)
-    uid = call.from_user.id
-    with get_conn() as conn:
-        s = conn.execute("SELECT group_name, full_name FROM students WHERE id=?", (sid,)).fetchone()
-        if not s:
-            return
-        conn.execute(
+        most = conn.execute(
             """
-            INSERT INTO attendance (group_name, student_id, att_date, status)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(student_id, att_date) DO UPDATE SET status=excluded.status
-            """,
-            (s["group_name"], sid, dt, st),
+            SELECT s.full_name, s.group_name,
+                   COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END), 0) AS p_cnt
+            FROM students s
+            LEFT JOIN attendance a ON a.student_id = s.id
+            GROUP BY s.id
+            ORDER BY p_cnt DESC, s.full_name ASC
+            LIMIT 10
+            """
+        ).fetchall()
+        least = conn.execute(
+            """
+            SELECT s.full_name, s.group_name,
+                   COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END), 0) AS p_cnt,
+                   COALESCE(SUM(CASE WHEN a.status='absent' THEN 1 ELSE 0 END), 0) AS ab_cnt
+            FROM students s
+            LEFT JOIN attendance a ON a.student_id = s.id
+            GROUP BY s.id
+            ORDER BY p_cnt ASC, ab_cnt DESC, s.full_name ASC
+            LIMIT 10
+            """
+        ).fetchall()
+
+    most_txt = "\n".join(f"• {r['full_name']} [{r['group_name']}]: <b>{r['p_cnt']}</b>" for r in most) or "—"
+    least_txt = (
+        "\n".join(
+            f"• {r['full_name']} [{r['group_name']}]: keldi <b>{r['p_cnt']}</b>, kelmadi <b>{r['ab_cnt']}</b>"
+            for r in least
         )
-        conn.commit()
-    bot.edit_message_text(
-        f"{status_label(uid, st)} — <b>{s['full_name']}</b> ({s['group_name']}, <code>{dt}</code>)",
-        call.message.chat.id,
-        call.message.message_id,
+        or "—"
+    )
+    bot.send_message(
+        message.chat.id,
+        f"📊 <b>Statistika paneli</b>\n\n"
+        f"🏆 <b>Eng ko'p keladiganlar:</b>\n{most_txt}\n\n"
+        f"⚠️ <b>Eng kam keladiganlar:</b>\n{least_txt}",
     )
 
 
-# OTA-ONALAR RAQAMI
-@bot.message_handler(func=lambda m: m.text in [v["menu_parents"] for v in TEXTS.values()])
-def menu_parents(message: types.Message):
-    track_user(message)
+def handle_parents(message: types.Message):
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT id, group_name, full_name, parent_phone FROM students ORDER BY group_name, full_name"
@@ -415,52 +388,7 @@ def menu_parents(message: types.Message):
     bot.send_message(message.chat.id, "\n".join(lines))
 
 
-# STATISTIKA PANELI (ENG KO'P / ENG KAM KELADIGANLAR)
-@bot.message_handler(func=lambda m: m.text in [v["menu_stats"] for v in TEXTS.values()])
-def menu_stats(message: types.Message):
-    track_user(message)
-    with get_conn() as conn:
-        most = conn.execute(
-            """
-            SELECT s.full_name, s.group_name,
-                   SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END) AS p_cnt
-            FROM students s
-            LEFT JOIN attendance a ON a.student_id = s.id
-            GROUP BY s.id
-            ORDER BY p_cnt DESC, s.full_name ASC
-            LIMIT 10
-            """
-        ).fetchall()
-        least = conn.execute(
-            """
-            SELECT s.full_name, s.group_name,
-                   SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END) AS p_cnt,
-                   SUM(CASE WHEN a.status='absent' THEN 1 ELSE 0 END) AS ab_cnt
-            FROM students s
-            LEFT JOIN attendance a ON a.student_id = s.id
-            GROUP BY s.id
-            ORDER BY p_cnt ASC, ab_cnt DESC, s.full_name ASC
-            LIMIT 10
-            """
-        ).fetchall()
-
-    most_txt = "\n".join(f"• {r['full_name']} [{r['group_name']}]: <b>{r['p_cnt']}</b>" for r in most) or "—"
-    least_txt = (
-        "\n".join(f"• {r['full_name']} [{r['group_name']}]: keldi <b>{r['p_cnt']}</b>, kelmadi <b>{r['ab_cnt']}</b>" for r in least)
-        or "—"
-    )
-    bot.send_message(
-        message.chat.id,
-        f"📊 <b>Statistika paneli</b>\n\n"
-        f"🏆 <b>Eng ko'p keladiganlar:</b>\n{most_txt}\n\n"
-        f"⚠️ <b>Eng kam keladiganlar:</b>\n{least_txt}",
-    )
-
-
-# SOZLAMALAR (ISM XATO KETSA TO'G'RILASH)
-@bot.message_handler(func=lambda m: m.text in [v["menu_settings"] for v in TEXTS.values()])
-def menu_settings(message: types.Message):
-    track_user(message)
+def handle_settings(message: types.Message):
     kb = types.InlineKeyboardMarkup(row_width=1)
     kb.add(
         types.InlineKeyboardButton("✏️ O'quvchi ismini to'g'rilash", callback_data="fix_name"),
@@ -470,60 +398,6 @@ def menu_settings(message: types.Message):
     bot.send_message(message.chat.id, "⚙️ <b>Sozlamalar:</b>", reply_markup=kb)
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "fix_name")
-def cb_fix_name(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    msg = bot.send_message(call.message.chat.id, "Format: <code>ID | Yangi Ism Familiya</code> (ID ni 📞 Ota-onalar raqami dan ko'ring)")
-    bot.register_next_step_handler(msg, save_fixed_name)
-
-
-def save_fixed_name(message: types.Message):
-    uid = message.from_user.id
-    parts = [p.strip() for p in (message.text or "").split("|")]
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1]:
-        bot.send_message(message.chat.id, "❌ Format noto'g'ri.", reply_markup=main_menu(uid))
-        return
-    sid, new_name = int(parts[0]), parts[1]
-    with get_conn() as conn:
-        cur = conn.execute("UPDATE students SET full_name=? WHERE id=?", (new_name, sid))
-        conn.commit()
-    bot.send_message(
-        message.chat.id,
-        "✅ Ism yangilandi." if cur.rowcount else "❌ ID topilmadi.",
-        reply_markup=main_menu(uid),
-    )
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "fix_phone")
-def cb_fix_phone(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    msg = bot.send_message(call.message.chat.id, "Format: <code>ID | +998901234567</code>")
-    bot.register_next_step_handler(msg, save_fixed_phone)
-
-
-def save_fixed_phone(message: types.Message):
-    uid = message.from_user.id
-    parts = [p.strip() for p in (message.text or "").split("|")]
-    if len(parts) != 2 or not parts[0].isdigit():
-        bot.send_message(message.chat.id, "❌ Format noto'g'ri.", reply_markup=main_menu(uid))
-        return
-    with get_conn() as conn:
-        cur = conn.execute("UPDATE students SET parent_phone=? WHERE id=?", (parts[1], int(parts[0])))
-        conn.commit()
-    bot.send_message(
-        message.chat.id,
-        "✅ Raqam yangilandi." if cur.rowcount else "❌ ID topilmadi.",
-        reply_markup=main_menu(uid),
-    )
-
-
-@bot.callback_query_handler(func=lambda c: c.data == "fix_lang")
-def cb_fix_lang(call: types.CallbackQuery):
-    bot.answer_callback_query(call.id)
-    bot.send_message(call.message.chat.id, "Tilni tanlang:", reply_markup=lang_kb())
-
-
-# EXCEL (BUGUNGI HISOBOT) + PDF VARIANT
 def build_simple_pdf(lines: list[str]) -> bytes:
     def esc(s: str) -> str:
         s = s.encode("latin-1", "replace").decode("latin-1")
@@ -578,9 +452,7 @@ def build_simple_pdf(lines: list[str]) -> bytes:
     return bytes(out)
 
 
-@bot.message_handler(func=lambda m: m.text in [v["menu_excel"] for v in TEXTS.values()])
-def menu_excel_today(message: types.Message):
-    track_user(message)
+def handle_excel_today(message: types.Message):
     today = now_tz().strftime("%Y-%m-%d")
     with get_conn() as conn:
         rows = conn.execute(
@@ -594,7 +466,6 @@ def menu_excel_today(message: types.Message):
             (today,),
         ).fetchall()
 
-    # Excel
     try:
         import openpyxl
 
@@ -609,7 +480,8 @@ def menu_excel_today(message: types.Message):
         bio_xlsx.seek(0)
         bio_xlsx.name = f"davomat_{today}.xlsx"
         bot.send_document(message.chat.id, bio_xlsx, caption=f"📄 Bugungi hisobot ({today})")
-    except ImportError:
+    except Exception as e:
+        logger.warning("Excel yaratishda fallback CSV: %s", e)
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["group", "student", "phone", "status"])
@@ -617,54 +489,9 @@ def menu_excel_today(message: types.Message):
             w.writerow([r["group_name"], r["full_name"], r["parent_phone"], r["status"]])
         bio_csv = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
         bio_csv.name = f"davomat_{today}.csv"
-        bot.send_document(message.chat.id, bio_csv)
+        bot.send_document(message.chat.id, bio_csv, caption=f"📄 Bugungi hisobot CSV ({today})")
 
-    # PDF varianti
     pdf_lines = [f"BUGUNGI DAVOMAT HISOBOTI ({today})", ""] + [
         f"{r['group_name']} | {r['full_name']} | {r['parent_phone']} | {r['status']}" for r in rows
     ]
-    bio_pdf = io.BytesIO(build_simple_pdf(pdf_lines))
-    bio_pdf.name = f"davomat_{today}.pdf"
-    bot.send_document(message.chat.id, bio_pdf, caption="📕 PDF varianti")
-
-
-# ZAXIRA
-@bot.message_handler(func=lambda m: m.text in [v["menu_backup"] for v in TEXTS.values()])
-def menu_backup(message: types.Message):
-    track_user(message)
-    if not os.path.exists(DB_PATH):
-        bot.send_message(message.chat.id, "❌ Baza topilmadi.")
-        return
-    tmp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
-            tmp_path = tmp.name
-        with sqlite3.connect(DB_PATH, timeout=30) as src, sqlite3.connect(tmp_path) as dst:
-            src.backup(dst)
-        with open(tmp_path, "rb") as f:
-            bot.send_document(message.chat.id, f, visible_file_name=f"backup_{now_tz().strftime('%Y-%m-%d_%H%M')}.db")
-    finally:
-        if tmp_path and os.path.exists(tmp_path):
-            os.remove(tmp_path)
-
-
-def run_bot():
-    init_db()
-    try:
-        bot.remove_webhook()
-        logger.info("Webhook tozalandi.")
-    except Exception as e:
-        logger.warning("remove_webhook xatosi: %s", e)
-
-    logger.info("POLLING STARTED | DB_PATH=%s", DB_PATH)
-    while True:
-        try:
-            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
-        except Exception as e:
-            err = str(e)
-            logger.error("Polling xatosi: %s", err)
-            time.sleep(15 if ("409" in err or "Conflict" in err) else 5)
-
-
-if __name__ == "__main__":
-    run_bot()
+    bio_pdf
