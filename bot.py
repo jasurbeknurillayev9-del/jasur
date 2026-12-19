@@ -642,9 +642,429 @@ def build_simple_pdf(lines: list[str]) -> bytes:
         cid, pid = nid, nid + 1
         nid += 2
         page_ids.append(pid)
-        objs.append((cid, f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream"))
-        objs.append(
-            (
-                pid,
-                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
-                f"/Resources << /Font << /F1 1 0 R >> >> /Contents {
+        objs.append((cid, b"<< /Length " + str(len(stream)).encode("ascii") + b" >>\nstream\n" + stream + b"\nendstream"))
+        page_dict = (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            b"/Resources << /Font << /F1 1 0 R >> >> /Contents "
+            + str(cid).encode("ascii")
+            + b" 0 R >>"
+        )
+        objs.append((pid, page_dict))
+    font_obj = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    kids = " ".join(f"{pid} 0 R" for pid in page_ids)
+    pages_obj = f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("ascii")
+    all_objs = [(1, font_obj), (2, pages_obj)] + objs
+    cat_id = nid
+    all_objs.append((cat_id, b"<< /Type /Catalog /Pages 2 0 R >>"))
+    all_objs.sort(key=lambda x: x[0])
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {0: 0}
+    for oid, body in all_objs:
+        offsets[oid] = len(out)
+        out.extend(f"{oid} 0 obj\n".encode("ascii") + body + b"\nendobj\n")
+    xref = len(out)
+    out.extend(f"xref\n0 {cat_id + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for i in range(1, cat_id + 1):
+        out.extend(f"{offsets[i]:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {cat_id + 1} /Root {cat_id} 0 R >>\nstartxref\n{xref}\n%%EOF".encode("ascii"))
+    return bytes(out)
+
+
+def handle_excel_today(message: types.Message):
+    uid = message.from_user.id
+    today = now_tz().strftime("%Y-%m-%d")
+    with get_conn() as conn:
+        if is_super_admin(uid):
+            rows = conn.execute(
+                """
+                SELECT a.group_name, s.full_name, s.parent_phone, a.status
+                FROM attendance a
+                JOIN students s ON s.id = a.student_id
+                WHERE a.att_date = ?
+                ORDER BY a.group_name, s.full_name
+                """,
+                (today,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT a.group_name, s.full_name, s.parent_phone, a.status
+                FROM attendance a
+                JOIN students s ON s.id = a.student_id
+                WHERE a.att_date = ?
+                  AND (
+                      a.owner_id = ?
+                      OR EXISTS (
+                          SELECT 1 FROM groups_tbl g
+                          JOIN group_shares gs ON gs.group_id = g.id
+                          WHERE g.name = a.group_name AND g.owner_id = a.owner_id AND gs.shared_user_id = ?
+                      )
+                  )
+                ORDER BY a.group_name, s.full_name
+                """,
+                (today, uid, uid),
+            ).fetchall()
+
+    try:
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = f"Bugun_{today}"
+        ws.append(["Guruh", "Ism Familiya", "Ota-ona raqami", "Holat"])
+        for r in rows:
+            ws.append([r["group_name"], r["full_name"], r["parent_phone"], r["status"]])
+        bio_xlsx = io.BytesIO()
+        wb.save(bio_xlsx)
+        bio_xlsx.seek(0)
+        bio_xlsx.name = f"davomat_{today}.xlsx"
+        bot.send_document(message.chat.id, bio_xlsx, caption=f"📄 Bugungi hisobot ({today})")
+    except Exception as e:
+        logger.warning("Excel yaratishda fallback CSV: %s", e)
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["group", "student", "phone", "status"])
+        for r in rows:
+            w.writerow([r["group_name"], r["full_name"], r["parent_phone"], r["status"]])
+        bio_csv = io.BytesIO(buf.getvalue().encode("utf-8-sig"))
+        bio_csv.name = f"davomat_{today}.csv"
+        bot.send_document(message.chat.id, bio_csv, caption=f"📄 Bugungi hisobot CSV ({today})")
+
+    pdf_lines = [f"BUGUNGI DAVOMAT HISOBOTI ({today})", ""] + [
+        f"{r['group_name']} | {r['full_name']} | {r['parent_phone']} | {r['status']}" for r in rows
+    ]
+    bio_pdf = io.BytesIO(build_simple_pdf(pdf_lines))
+    bio_pdf.name = f"davomat_{today}.pdf"
+    bot.send_document(message.chat.id, bio_pdf, caption="📕 PDF varianti")
+
+
+def handle_backup(message: types.Message):
+    if not os.path.exists(DB_PATH):
+        bot.send_message(message.chat.id, "❌ Baza topilmadi.")
+        return
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp_path = tmp.name
+        with sqlite3.connect(DB_PATH, timeout=30) as src, sqlite3.connect(tmp_path) as dst:
+            src.backup(dst)
+        with open(tmp_path, "rb") as f:
+            bot.send_document(
+                message.chat.id,
+                f,
+                visible_file_name=f"backup_{now_tz().strftime('%Y-%m-%d_%H%M')}.db",
+            )
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@bot.message_handler(content_types=["web_app_data"])
+def handle_webapp_data(message: types.Message):
+    uid = message.from_user.id if message.from_user else 0
+    track_user(message)
+    try:
+        data = json.loads(message.web_app_data.data)
+    except Exception:
+        bot.send_message(message.chat.id, "❌ Web App ma'lumoti o'qilmadi.")
+        return
+
+    if data.get("action") == "attendance":
+        grp = (data.get("group") or "").strip()
+        name = (data.get("student") or "").strip()
+        st = (data.get("status") or "present").strip()
+        if not grp or not name:
+            bot.send_message(message.chat.id, "❌ Guruh va o'quvchi ismi bo'sh bo'lmasligi kerak.")
+            return
+        if st not in ("present", "absent", "excused"):
+            st = "present"
+        today = now_tz().strftime("%Y-%m-%d")
+        with get_conn() as conn:
+            resolved = resolve_group_for_user(conn, uid, grp)
+            if resolved is None:
+                owner_id = uid
+                conn.execute("INSERT OR IGNORE INTO groups_tbl (owner_id, name) VALUES (?, ?)", (owner_id, grp))
+            else:
+                owner_id, grp = resolved
+            conn.execute(
+                """
+                INSERT INTO students (owner_id, group_name, full_name, parent_phone)
+                VALUES (?, ?, ?, '')
+                ON CONFLICT(owner_id, group_name, full_name) DO NOTHING
+                """,
+                (owner_id, grp, name),
+            )
+            s = conn.execute(
+                "SELECT id FROM students WHERE owner_id=? AND group_name=? AND full_name=?",
+                (owner_id, grp, name),
+            ).fetchone()
+            if s:
+                conn.execute(
+                    """
+                    INSERT INTO attendance (owner_id, group_name, student_id, att_date, status)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(student_id, att_date) DO UPDATE SET status=excluded.status
+                    """,
+                    (owner_id, grp, s["id"], today, st),
+                )
+            conn.commit()
+        bot.send_message(
+            message.chat.id,
+            f"✅ Saqlandi: <b>{name}</b> ({grp}) — {status_label(uid, st)}",
+            reply_markup=main_menu(uid),
+        )
+
+
+@bot.callback_query_handler(func=lambda c: True)
+def cb_all(call: types.CallbackQuery):
+    data = call.data or ""
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    bot.answer_callback_query(call.id)
+
+    try:
+        if data == "grp_add":
+            msg = bot.send_message(chat_id, "Guruh nomini kiriting:")
+            bot.register_next_step_handler(msg, save_group)
+        elif data == "grp_share":
+            msg = bot.send_message(chat_id, "Format: <code>Guruh_ID | Foydalanuvchi_ID</code>")
+            bot.register_next_step_handler(msg, save_group_share)
+        elif data == "std_add":
+            msg = bot.send_message(chat_id, "Format: <code>Guruh | Ism Familiya | +998901234567</code>")
+            bot.register_next_step_handler(msg, save_student)
+        elif data.startswith("att_g:"):
+            gid = int(data.split(":", 1)[1])
+            today = now_tz().strftime("%Y-%m-%d")
+            with get_conn() as conn:
+                if is_super_admin(uid):
+                    g = conn.execute("SELECT id, owner_id, name FROM groups_tbl WHERE id=?", (gid,)).fetchone()
+                else:
+                    g = conn.execute(
+                        """
+                        SELECT g.id, g.owner_id, g.name
+                        FROM groups_tbl g
+                        WHERE g.id = ?
+                          AND (
+                              g.owner_id = ?
+                              OR EXISTS (
+                                  SELECT 1 FROM group_shares gs
+                                  WHERE gs.group_id = g.id AND gs.shared_user_id = ?
+                              )
+                          )
+                        """,
+                        (gid, uid, uid),
+                    ).fetchone()
+                if not g:
+                    bot.send_message(chat_id, "❌ Guruh topilmadi yoki ruxsat yo'q.")
+                    return
+                students = conn.execute(
+                    "SELECT id, full_name FROM students WHERE group_name=? AND owner_id=? ORDER BY full_name",
+                    (g["name"], g["owner_id"]),
+                ).fetchall()
+            if not students:
+                bot.send_message(chat_id, f"<b>{g['name']}</b> guruhida odam yo'q.")
+                return
+            for s in students[:30]:
+                kb = types.InlineKeyboardMarkup(row_width=3)
+                kb.add(
+                    types.InlineKeyboardButton(t(uid, "st_present"), callback_data=f"mk:{s['id']}:present:{today}"),
+                    types.InlineKeyboardButton(t(uid, "st_absent"), callback_data=f"mk:{s['id']}:absent:{today}"),
+                    types.InlineKeyboardButton(t(uid, "st_excused"), callback_data=f"mk:{s['id']}:excused:{today}"),
+                )
+                bot.send_message(chat_id, f"<b>{s['full_name']}</b> ({g['name']}, {today})", reply_markup=kb)
+        elif data.startswith("mk:"):
+            _, sid_str, st, dt = data.split(":", 3)
+            sid = int(sid_str)
+            with get_conn() as conn:
+                s = conn.execute("SELECT id, owner_id, group_name, full_name FROM students WHERE id=?", (sid,)).fetchone()
+                if not s:
+                    return
+                if not is_super_admin(uid) and resolve_group_for_user(conn, uid, s["group_name"]) is None:
+                    bot.send_message(chat_id, "❌ Ruxsat yo'q.")
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO attendance (owner_id, group_name, student_id, att_date, status)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(student_id, att_date) DO UPDATE SET status=excluded.status
+                    """,
+                    (s["owner_id"], s["group_name"], sid, dt, st),
+                )
+                conn.commit()
+            bot.edit_message_text(
+                f"{status_label(uid, st)} — <b>{s['full_name']}</b> ({s['group_name']}, <code>{dt}</code>)",
+                chat_id,
+                call.message.message_id,
+            )
+        elif data == "fix_name":
+            msg = bot.send_message(chat_id, "Format: <code>ID | Yangi Ism Familiya</code>")
+            bot.register_next_step_handler(msg, save_fixed_name)
+        elif data == "fix_phone":
+            msg = bot.send_message(chat_id, "Format: <code>ID | +998901234567</code>")
+            bot.register_next_step_handler(msg, save_fixed_phone)
+        elif data == "fix_lang":
+            bot.send_message(chat_id, "Tilni tanlang:", reply_markup=lang_kb())
+    except Exception as e:
+        logger.exception("Callback xatosi (%s): %s", data, e)
+        bot.send_message(chat_id, "❌ Xatolik yuz berdi, logni tekshiring.")
+
+
+def save_group(message: types.Message):
+    uid = message.from_user.id
+    name = (message.text or "").strip()
+    if not name or detect_menu_key(name):
+        bot.send_message(message.chat.id, "❌ Guruh nomi bo'sh bo'lmasligi kerak.", reply_markup=main_menu(uid))
+        return
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO groups_tbl (owner_id, name) VALUES (?, ?)",
+            (uid, name),
+        )
+        conn.commit()
+    bot.send_message(message.chat.id, f"✅ Guruh qo'shildi: <b>{name}</b>", reply_markup=main_menu(uid))
+
+
+def save_group_share(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        bot.send_message(message.chat.id, "❌ Format: <code>Guruh_ID | Foydalanuvchi_ID</code>", reply_markup=main_menu(uid))
+        return
+    gid, target_uid = int(parts[0]), int(parts[1])
+    with get_conn() as conn:
+        g = conn.execute("SELECT id, owner_id, name FROM groups_tbl WHERE id=?", (gid,)).fetchone()
+        if not g:
+            bot.send_message(message.chat.id, "❌ Guruh topilmadi.", reply_markup=main_menu(uid))
+            return
+        if not is_super_admin(uid) and int(g["owner_id"]) != uid:
+            bot.send_message(message.chat.id, "❌ Faqat o'z guruhingizni ulasha olasiz.", reply_markup=main_menu(uid))
+            return
+        conn.execute(
+            "INSERT OR IGNORE INTO group_shares (group_id, shared_user_id) VALUES (?, ?)",
+            (gid, target_uid),
+        )
+        conn.commit()
+    bot.send_message(
+        message.chat.id,
+        f"✅ <b>{g['name']}</b> guruhi <code>{target_uid}</code> foydalanuvchiga ulashildi.",
+        reply_markup=main_menu(uid),
+    )
+
+
+def save_student(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) < 2:
+        bot.send_message(message.chat.id, "❌ Format: <code>Guruh | Ism Familiya | +998...</code>", reply_markup=main_menu(uid))
+        return
+    grp, name = parts[0], parts[1]
+    phone = parts[2] if len(parts) >= 3 else ""
+    with get_conn() as conn:
+        resolved = resolve_group_for_user(conn, uid, grp)
+        if resolved is None:
+            owner_id = uid
+            conn.execute("INSERT OR IGNORE INTO groups_tbl (owner_id, name) VALUES (?, ?)", (owner_id, grp))
+        else:
+            owner_id, grp = resolved
+        conn.execute(
+            """
+            INSERT INTO students (owner_id, group_name, full_name, parent_phone)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(owner_id, group_name, full_name) DO UPDATE SET
+                parent_phone=CASE WHEN excluded.parent_phone != '' THEN excluded.parent_phone ELSE students.parent_phone END
+            """,
+            (owner_id, grp, name, phone),
+        )
+        conn.commit()
+    bot.send_message(message.chat.id, f"✅ Qo'shildi: <b>{name}</b> ({grp})", reply_markup=main_menu(uid))
+
+
+def save_fixed_name(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1]:
+        bot.send_message(message.chat.id, "❌ Format: <code>ID | Yangi Ism Familiya</code>", reply_markup=main_menu(uid))
+        return
+    sid = int(parts[0])
+    with get_conn() as conn:
+        row = conn.execute("SELECT owner_id FROM students WHERE id=?", (sid,)).fetchone()
+        if not row:
+            bot.send_message(message.chat.id, "❌ ID topilmadi.", reply_markup=main_menu(uid))
+            return
+        if not is_super_admin(uid) and int(row["owner_id"]) != uid:
+            bot.send_message(message.chat.id, "❌ Ruxsat yo'q.", reply_markup=main_menu(uid))
+            return
+        conn.execute("UPDATE students SET full_name=? WHERE id=?", (parts[1], sid))
+        conn.commit()
+    bot.send_message(message.chat.id, "✅ Ism yangilandi.", reply_markup=main_menu(uid))
+
+
+def save_fixed_phone(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) != 2 or not parts[0].isdigit():
+        bot.send_message(message.chat.id, "❌ Format: <code>ID | +998901234567</code>", reply_markup=main_menu(uid))
+        return
+    sid = int(parts[0])
+    with get_conn() as conn:
+        row = conn.execute("SELECT owner_id FROM students WHERE id=?", (sid,)).fetchone()
+        if not row:
+            bot.send_message(message.chat.id, "❌ ID topilmadi.", reply_markup=main_menu(uid))
+            return
+        if not is_super_admin(uid) and int(row["owner_id"]) != uid:
+            bot.send_message(message.chat.id, "❌ Ruxsat yo'q.", reply_markup=main_menu(uid))
+            return
+        conn.execute("UPDATE students SET parent_phone=? WHERE id=?", (parts[1], sid))
+        conn.commit()
+    bot.send_message(message.chat.id, "✅ Raqam yangilandi.", reply_markup=main_menu(uid))
+
+
+@bot.message_handler(func=lambda m: True)
+def menu_router(message: types.Message):
+    track_user(message)
+    key = detect_menu_key(message.text)
+    if not key:
+        return
+    try:
+        if key == "menu_groups":
+            handle_groups(message)
+        elif key == "menu_att":
+            handle_attendance(message)
+        elif key == "menu_stats":
+            handle_stats(message)
+        elif key == "menu_parents":
+            handle_parents(message)
+        elif key == "menu_settings":
+            handle_settings(message)
+        elif key == "menu_excel":
+            handle_excel_today(message)
+        elif key == "menu_backup":
+            handle_backup(message)
+    except Exception as e:
+        logger.exception("Menyu xatosi (%s): %s", key, e)
+        bot.send_message(message.chat.id, "❌ Amalni bajarishda xatolik yuz berdi.")
+
+
+def run_bot():
+    init_db()
+    try:
+        bot.delete_webhook(drop_pending_updates=True)
+        logger.info("Webhook tozalandi.")
+    except Exception as e:
+        logger.warning("delete_webhook xatosi: %s", e)
+
+    setup_menu_button()
+
+    logger.info("POLLING STARTED | DB_PATH=%s | ADMINS=%s", DB_PATH, sorted(ADMIN_IDS))
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+        except Exception as e:
+            err = str(e)
+            logger.error("Polling xatosi: %s", err)
+            time.sleep(15 if ("409" in err or "Conflict" in err) else 5)
+
+
+if __name__ == "__main__":
+    run_bot()
