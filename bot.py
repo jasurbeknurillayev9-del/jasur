@@ -1,5 +1,6 @@
 import csv
 import io
+import json
 import logging
 import os
 import sqlite3
@@ -10,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import telebot
 from telebot import types
+from telebot.types import BotCommand, BotCommandScopeDefault, MenuButtonWebApp, WebAppInfo
 
 logging.basicConfig(
     level=logging.INFO,
@@ -22,6 +24,7 @@ BOT_TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
 DB_PATH = (os.getenv("DB_PATH") or "/data/davomat.db").strip()
 TZ_OFFSET_HOURS = int((os.getenv("TZ_OFFSET") or "5").strip())
 TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
+WEBAPP_URL = (os.getenv("WEBAPP_URL") or "").strip()
 
 ADMIN_IDS: set[int] = {
     int(x.strip())
@@ -58,6 +61,7 @@ TEXTS = {
         "menu_settings": "⚙️ Sozlamalar",
         "menu_excel": "📄 Excel (Bugun + PDF)",
         "menu_backup": "💾 Zaxira",
+        "menu_webapp": "🌐 Web App",
         "st_present": "✅ Keldi",
         "st_absent": "❌ Kelmadi",
         "st_excused": "📝 Sababli",
@@ -72,6 +76,7 @@ TEXTS = {
         "menu_settings": "⚙️ Settings",
         "menu_excel": "📄 Excel (Today + PDF)",
         "menu_backup": "💾 Backup",
+        "menu_webapp": "🌐 Web App",
         "st_present": "✅ Present",
         "st_absent": "❌ Absent",
         "st_excused": "📝 Excused",
@@ -86,6 +91,7 @@ TEXTS = {
         "menu_settings": "⚙️ Настройки",
         "menu_excel": "📄 Excel (Сегодня + PDF)",
         "menu_backup": "💾 Бэкап",
+        "menu_webapp": "🌐 Web App",
         "st_present": "✅ Был",
         "st_absent": "❌ Не был",
         "st_excused": "📝 Уважительная",
@@ -100,6 +106,7 @@ TEXTS = {
         "menu_settings": "⚙️ Баптаулар",
         "menu_excel": "📄 Excel (Бүгін + PDF)",
         "menu_backup": "💾 Резерв",
+        "menu_webapp": "🌐 Web App",
         "st_present": "✅ Келді",
         "st_absent": "❌ Келмеді",
         "st_excused": "📝 Себепті",
@@ -121,4 +128,523 @@ def now_tz() -> datetime:
     return datetime.now(TZ)
 
 
-def is_super_admin(user_id: int) -> bool
+def is_super_admin(user_id: int) -> bool:
+    return user_id in ADMIN_IDS
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    return conn
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return {row["name"] for row in rows}
+
+
+def ensure_owner_columns(conn: sqlite3.Connection):
+    for tbl in ("groups_tbl", "students", "attendance"):
+        cols = _table_columns(conn, tbl)
+        if cols and "owner_id" not in cols:
+            logger.warning("Eski %s jadvaliga owner_id qo'shilyapti...", tbl)
+            conn.execute(f"ALTER TABLE {tbl} ADD COLUMN owner_id INTEGER")
+            if DEFAULT_OWNER_ID is not None:
+                conn.execute(
+                    f"UPDATE {tbl} SET owner_id = ? WHERE owner_id IS NULL",
+                    (DEFAULT_OWNER_ID,),
+                )
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_groups_owner ON groups_tbl(owner_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_students_owner ON students(owner_id)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_att_owner_date ON attendance(owner_id, att_date)")
+
+
+def ensure_schema_compat(conn: sqlite3.Connection):
+    stamp = now_tz().strftime("%Y%m%d_%H%M%S")
+
+    users_cols = _table_columns(conn, "users")
+    if users_cols and "lang" not in users_cols:
+        conn.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT 'uz'")
+
+    students_cols = _table_columns(conn, "students")
+    if students_cols and "group_name" not in students_cols:
+        backup_tbl = f"students_old_{stamp}"
+        logger.warning("Eski students sxemasi -> %s", backup_tbl)
+        conn.execute(f"ALTER TABLE students RENAME TO {backup_tbl}")
+        conn.execute(
+            """
+            CREATE TABLE students (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                parent_phone TEXT DEFAULT '',
+                UNIQUE(owner_id, group_name, full_name)
+            )
+            """
+        )
+    elif students_cols and "parent_phone" not in students_cols:
+        conn.execute("ALTER TABLE students ADD COLUMN parent_phone TEXT DEFAULT ''")
+
+    att_cols = _table_columns(conn, "attendance")
+    if att_cols and "student_id" not in att_cols:
+        backup_tbl = f"attendance_old_{stamp}"
+        logger.warning("Eski attendance sxemasi -> %s", backup_tbl)
+        conn.execute(f"ALTER TABLE attendance RENAME TO {backup_tbl}")
+        conn.execute(
+            """
+            CREATE TABLE attendance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                student_id INTEGER NOT NULL,
+                att_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                UNIQUE(student_id, att_date)
+            )
+            """
+        )
+
+    ensure_owner_columns(conn)
+
+
+def init_db():
+    with get_conn() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                username TEXT,
+                full_name TEXT,
+                lang TEXT DEFAULT 'uz',
+                last_seen TEXT
+            );
+            CREATE TABLE IF NOT EXISTS groups_tbl (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                UNIQUE(owner_id, name)
+            );
+            CREATE TABLE IF NOT EXISTS group_shares (
+                group_id INTEGER NOT NULL,
+                shared_user_id INTEGER NOT NULL,
+                PRIMARY KEY (group_id, shared_user_id)
+            );
+            CREATE TABLE IF NOT EXISTS students (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                full_name TEXT NOT NULL,
+                parent_phone TEXT DEFAULT '',
+                UNIQUE(owner_id, group_name, full_name)
+            );
+            CREATE TABLE IF NOT EXISTS attendance (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                owner_id INTEGER NOT NULL,
+                group_name TEXT NOT NULL,
+                student_id INTEGER NOT NULL,
+                att_date TEXT NOT NULL,
+                status TEXT NOT NULL,
+                UNIQUE(student_id, att_date)
+            );
+            """
+        )
+        ensure_schema_compat(conn)
+        conn.commit()
+
+
+def track_user(message: types.Message):
+    u = message.from_user
+    if not u:
+        return
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (user_id, username, full_name, lang, last_seen)
+            VALUES (?, ?, ?, 'uz', ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username=excluded.username,
+                full_name=excluded.full_name,
+                last_seen=excluded.last_seen
+            """,
+            (
+                u.id,
+                u.username or "",
+                f"{u.first_name or ''} {u.last_name or ''}".strip(),
+                now_tz().strftime("%Y-%m-%d %H:%M:%S"),
+            ),
+        )
+        conn.commit()
+
+
+def get_lang(user_id: int) -> str:
+    with get_conn() as conn:
+        row = conn.execute("SELECT lang FROM users WHERE user_id=?", (user_id,)).fetchone()
+        return row["lang"] if row and row["lang"] in TEXTS else "uz"
+
+
+def set_lang(user_id: int, lang: str):
+    if lang not in TEXTS:
+        lang = "uz"
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO users (user_id, lang, last_seen) VALUES (?, ?, ?) "
+            "ON CONFLICT(user_id) DO UPDATE SET lang=excluded.lang",
+            (user_id, lang, now_tz().strftime("%Y-%m-%d %H:%M:%S")),
+        )
+        conn.commit()
+
+
+def t(user_id: int, key: str) -> str:
+    return TEXTS.get(get_lang(user_id), TEXTS["uz"]).get(key, key)
+
+
+def detect_menu_key(text: str | None) -> str | None:
+    if not text:
+        return None
+    clean = text.strip()
+    for key in MENU_KEYS:
+        if any(pack[key] == clean for pack in TEXTS.values()):
+            return key
+    return None
+
+
+def lang_kb() -> types.InlineKeyboardMarkup:
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton(LANG_LABELS["uz"], callback_data="lang:uz"),
+        types.InlineKeyboardButton(LANG_LABELS["en"], callback_data="lang:en"),
+        types.InlineKeyboardButton(LANG_LABELS["ru"], callback_data="lang:ru"),
+        types.InlineKeyboardButton(LANG_LABELS["kk"], callback_data="lang:kk"),
+    )
+    return kb
+
+
+def main_menu(user_id: int) -> types.ReplyKeyboardMarkup:
+    kb = types.ReplyKeyboardMarkup(resize_keyboard=True)
+    kb.row(t(user_id, "menu_groups"), t(user_id, "menu_att"))
+    kb.row(t(user_id, "menu_stats"), t(user_id, "menu_parents"))
+    kb.row(t(user_id, "menu_settings"), t(user_id, "menu_excel"))
+    if WEBAPP_URL.startswith("https://"):
+        kb.row(
+            t(user_id, "menu_backup"),
+            types.KeyboardButton(t(user_id, "menu_webapp"), web_app=WebAppInfo(url=WEBAPP_URL)),
+        )
+    else:
+        kb.row(t(user_id, "menu_backup"))
+    return kb
+
+
+def status_label(user_id: int, st: str) -> str:
+    mapping = {"present": "st_present", "absent": "st_absent", "excused": "st_excused"}
+    return t(user_id, mapping.get(st, "st_present"))
+
+
+def setup_menu_button():
+    commands = [
+        BotCommand("start", "Botni boshlash / til tanlash"),
+        BotCommand("menu", "Asosiy menyuni ochish"),
+        BotCommand("lang", "Tilni o'zgartirish"),
+    ]
+    try:
+        bot.set_my_commands(commands, scope=BotCommandScopeDefault())
+    except Exception as e:
+        logger.warning("set_my_commands xatosi: %s", e)
+
+    if WEBAPP_URL.startswith("https://"):
+        try:
+            bot.set_chat_menu_button(
+                menu_button=MenuButtonWebApp(
+                    text="Davomat",
+                    web_app=WebAppInfo(url=WEBAPP_URL),
+                )
+            )
+            logger.info("MenuButtonWebApp o'rnatildi: %s", WEBAPP_URL)
+        except Exception as e:
+            logger.warning("set_chat_menu_button xatosi: %s", e)
+    else:
+        logger.warning("WEBAPP_URL https:// bilan boshlanmagan, MenuButtonWebApp o'rnatilmadi.")
+
+
+def accessible_groups(conn: sqlite3.Connection, user_id: int) -> list[sqlite3.Row]:
+    if is_super_admin(user_id):
+        return conn.execute(
+            """
+            SELECT g.id, g.owner_id, g.name,
+                   (SELECT COUNT(*) FROM students s
+                    WHERE s.group_name=g.name AND s.owner_id=g.owner_id) AS cnt
+            FROM groups_tbl g
+            ORDER BY g.name
+            """
+        ).fetchall()
+    return conn.execute(
+        """
+        SELECT g.id, g.owner_id, g.name,
+               (SELECT COUNT(*) FROM students s
+                WHERE s.group_name=g.name AND s.owner_id=g.owner_id) AS cnt
+        FROM groups_tbl g
+        WHERE g.owner_id = ?
+           OR EXISTS (
+               SELECT 1 FROM group_shares gs
+               WHERE gs.group_id = g.id AND gs.shared_user_id = ?
+           )
+        ORDER BY g.name
+        """,
+        (user_id, user_id),
+    ).fetchall()
+
+
+def resolve_group_for_user(conn: sqlite3.Connection, user_id: int, group_name: str) -> tuple[int, str] | None:
+    if is_super_admin(user_id):
+        row = conn.execute(
+            "SELECT owner_id, name FROM groups_tbl WHERE name=? LIMIT 1",
+            (group_name,),
+        ).fetchone()
+        if row:
+            return int(row["owner_id"]), row["name"]
+        return user_id, group_name
+
+    row = conn.execute(
+        """
+        SELECT g.owner_id, g.name
+        FROM groups_tbl g
+        WHERE g.name = ?
+          AND (
+              g.owner_id = ?
+              OR EXISTS (
+                  SELECT 1 FROM group_shares gs
+                  WHERE gs.group_id = g.id AND gs.shared_user_id = ?
+              )
+          )
+        LIMIT 1
+        """,
+        (group_name, user_id, user_id),
+    ).fetchone()
+    if row:
+        return int(row["owner_id"]), row["name"]
+    return None
+
+
+@bot.message_handler(commands=["start", "lang"])
+def cmd_start(message: types.Message):
+    uid = message.from_user.id if message.from_user else 0
+    logger.info("START from %s", uid)
+    track_user(message)
+    bot.send_message(message.chat.id, f"👋 <b>{t(uid, 'welcome')}</b>", reply_markup=lang_kb())
+
+
+@bot.message_handler(commands=["menu"])
+def cmd_menu(message: types.Message):
+    uid = message.from_user.id if message.from_user else 0
+    track_user(message)
+    bot.send_message(message.chat.id, "👇", reply_markup=main_menu(uid))
+
+
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("lang:")))
+def cb_lang(call: types.CallbackQuery):
+    lang = call.data.split(":", 1)[1]
+    uid = call.from_user.id
+    set_lang(uid, lang)
+    bot.answer_callback_query(call.id)
+    bot.edit_message_text(t(uid, "lang_set"), call.message.chat.id, call.message.message_id)
+    bot.send_message(call.message.chat.id, "👇", reply_markup=main_menu(uid))
+
+
+def handle_groups(message: types.Message):
+    uid = message.from_user.id
+    with get_conn() as conn:
+        groups = accessible_groups(conn, uid)
+    if groups:
+        lines = []
+        for g in groups:
+            tag = f" (owner <code>{g['owner_id']}</code>)" if is_super_admin(uid) and g["owner_id"] != uid else ""
+            lines.append(f"• ID <code>{g['id']}</code> — <b>{g['name']}</b> ({g['cnt']}){tag}")
+        text = "👥 <b>Sizning guruhlaringiz:</b>\n" + "\n".join(lines)
+    else:
+        text = "👥 Hali guruhingiz yo'q."
+
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    kb.add(
+        types.InlineKeyboardButton("➕ Guruh qo'shish", callback_data="grp_add"),
+        types.InlineKeyboardButton("➕ Odam qo'shish", callback_data="std_add"),
+    )
+    kb.add(types.InlineKeyboardButton("🔗 Guruhni ulashish", callback_data="grp_share"))
+    bot.send_message(message.chat.id, text, reply_markup=kb)
+
+
+def handle_attendance(message: types.Message):
+    uid = message.from_user.id
+    with get_conn() as conn:
+        groups = accessible_groups(conn, uid)
+    if not groups:
+        bot.send_message(message.chat.id, "Avval guruh qo'shing.")
+        return
+    kb = types.InlineKeyboardMarkup(row_width=2)
+    for g in groups[:20]:
+        kb.add(types.InlineKeyboardButton(f"📌 {g['name']}", callback_data=f"att_g:{g['id']}"))
+    bot.send_message(message.chat.id, "Guruhni tanlang:", reply_markup=kb)
+
+
+def handle_stats(message: types.Message):
+    uid = message.from_user.id
+    with get_conn() as conn:
+        if is_super_admin(uid):
+            most = conn.execute(
+                """
+                SELECT s.full_name, s.group_name,
+                       COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END), 0) AS p_cnt
+                FROM students s
+                LEFT JOIN attendance a ON a.student_id = s.id
+                GROUP BY s.id
+                ORDER BY p_cnt DESC, s.full_name ASC
+                LIMIT 10
+                """
+            ).fetchall()
+            least = conn.execute(
+                """
+                SELECT s.full_name, s.group_name,
+                       COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END), 0) AS p_cnt,
+                       COALESCE(SUM(CASE WHEN a.status='absent' THEN 1 ELSE 0 END), 0) AS ab_cnt
+                FROM students s
+                LEFT JOIN attendance a ON a.student_id = s.id
+                GROUP BY s.id
+                ORDER BY p_cnt ASC, ab_cnt DESC, s.full_name ASC
+                LIMIT 10
+                """
+            ).fetchall()
+        else:
+            most = conn.execute(
+                """
+                SELECT s.full_name, s.group_name,
+                       COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END), 0) AS p_cnt
+                FROM students s
+                LEFT JOIN attendance a ON a.student_id = s.id
+                WHERE s.owner_id = ?
+                   OR EXISTS (
+                       SELECT 1 FROM groups_tbl g
+                       JOIN group_shares gs ON gs.group_id = g.id
+                       WHERE g.name = s.group_name AND g.owner_id = s.owner_id AND gs.shared_user_id = ?
+                   )
+                GROUP BY s.id
+                ORDER BY p_cnt DESC, s.full_name ASC
+                LIMIT 10
+                """,
+                (uid, uid),
+            ).fetchall()
+            least = conn.execute(
+                """
+                SELECT s.full_name, s.group_name,
+                       COALESCE(SUM(CASE WHEN a.status='present' THEN 1 ELSE 0 END), 0) AS p_cnt,
+                       COALESCE(SUM(CASE WHEN a.status='absent' THEN 1 ELSE 0 END), 0) AS ab_cnt
+                FROM students s
+                LEFT JOIN attendance a ON a.student_id = s.id
+                WHERE s.owner_id = ?
+                   OR EXISTS (
+                       SELECT 1 FROM groups_tbl g
+                       JOIN group_shares gs ON gs.group_id = g.id
+                       WHERE g.name = s.group_name AND g.owner_id = s.owner_id AND gs.shared_user_id = ?
+                   )
+                GROUP BY s.id
+                ORDER BY p_cnt ASC, ab_cnt DESC, s.full_name ASC
+                LIMIT 10
+                """,
+                (uid, uid),
+            ).fetchall()
+
+    most_txt = "\n".join(f"• {r['full_name']} [{r['group_name']}]: <b>{r['p_cnt']}</b>" for r in most) or "—"
+    least_txt = (
+        "\n".join(
+            f"• {r['full_name']} [{r['group_name']}]: keldi <b>{r['p_cnt']}</b>, kelmadi <b>{r['ab_cnt']}</b>"
+            for r in least
+        )
+        or "—"
+    )
+    bot.send_message(
+        message.chat.id,
+        "📊 <b>Statistika paneli</b>\n\n"
+        f"🏆 <b>Eng ko'p keladiganlar:</b>\n{most_txt}\n\n"
+        f"⚠️ <b>Eng kam keladiganlar:</b>\n{least_txt}",
+    )
+
+
+def handle_parents(message: types.Message):
+    uid = message.from_user.id
+    with get_conn() as conn:
+        if is_super_admin(uid):
+            rows = conn.execute(
+                "SELECT id, group_name, full_name, parent_phone FROM students ORDER BY group_name, full_name"
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT s.id, s.group_name, s.full_name, s.parent_phone
+                FROM students s
+                WHERE s.owner_id = ?
+                   OR EXISTS (
+                       SELECT 1 FROM groups_tbl g
+                       JOIN group_shares gs ON gs.group_id = g.id
+                       WHERE g.name = s.group_name AND g.owner_id = s.owner_id AND gs.shared_user_id = ?
+                   )
+                ORDER BY s.group_name, s.full_name
+                """,
+                (uid, uid),
+            ).fetchall()
+    if not rows:
+        bot.send_message(message.chat.id, "O'quvchilar ro'yxati bo'sh.")
+        return
+    lines = ["📞 <b>Guruh ota-onalari raqamlari:</b>\n"]
+    for r in rows[:60]:
+        phone = r["parent_phone"] or "—"
+        lines.append(f"• ID <code>{r['id']}</code> | [{r['group_name']}] <b>{r['full_name']}</b>: <code>{phone}</code>")
+    bot.send_message(message.chat.id, "\n".join(lines))
+
+
+def handle_settings(message: types.Message):
+    uid = message.from_user.id
+    kb = types.InlineKeyboardMarkup(row_width=1)
+    kb.add(
+        types.InlineKeyboardButton("✏️ O'quvchi ismini to'g'rilash", callback_data="fix_name"),
+        types.InlineKeyboardButton("📞 Ota-ona raqamini yangilash", callback_data="fix_phone"),
+        types.InlineKeyboardButton("🌐 Tilni o'zgartirish", callback_data="fix_lang"),
+    )
+    bot.send_message(
+        message.chat.id,
+        f"⚙️ <b>Sozlamalar</b> (Sizning ID: <code>{uid}</code>):",
+        reply_markup=kb,
+    )
+
+
+def build_simple_pdf(lines: list[str]) -> bytes:
+    def esc(s: str) -> str:
+        s = s.encode("latin-1", "replace").decode("latin-1")
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    wrapped = []
+    for line in lines:
+        while len(line) > 85:
+            wrapped.append(line[:85])
+            line = line[85:]
+        wrapped.append(line)
+
+    pages = [wrapped[i : i + 55] for i in range(0, max(len(wrapped), 1), 55)]
+    objs = []
+    page_ids = []
+    nid = 3
+    for p in pages:
+        cmds = ["BT", "/F1 9 Tf", "40 790 Td", "13 TL"]
+        for i, line in enumerate(p):
+            cmds.append(f"({esc(line)}) Tj" if i == 0 else f"T* ({esc(line)}) Tj")
+        cmds.append("ET")
+        stream = "\n".join(cmds).encode("latin-1", "replace")
+        cid, pid = nid, nid + 1
+        nid += 2
+        page_ids.append(pid)
+        objs.append((cid, f"<< /Length {len(stream)} >>\nstream\n".encode("ascii") + stream + b"\nendstream"))
+        objs.append(
+            (
+                pid,
+                f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+                f"/Resources << /Font << /F1 1 0 R >> >> /Contents {
