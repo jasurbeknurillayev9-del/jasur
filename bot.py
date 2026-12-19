@@ -315,7 +315,7 @@ def get_role(user_id: int) -> str:
     return row[0] if row else "editor"
 
 
-def (user_id: int, allowed: set) -> bool:
+def has_role(user_id: int, allowed: set) -> bool:
     return get_role(user_id) in allowed
 
 
