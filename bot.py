@@ -99,7 +99,15 @@ TEXTS = {
     },
 }
 
-ALL_KEYS = ("menu_groups", "menu_att", "menu_stats", "menu_parents", "menu_settings", "menu_excel", "menu_backup")
+MENU_KEYS = (
+    "menu_groups",
+    "menu_att",
+    "menu_stats",
+    "menu_parents",
+    "menu_settings",
+    "menu_excel",
+    "menu_backup",
+)
 
 
 def now_tz() -> datetime:
@@ -250,8 +258,8 @@ def detect_menu_key(text: str | None) -> str | None:
     if not text:
         return None
     clean = text.strip()
-    for key in ALL_KEYS:
-        if any(lang_pack[key] == clean for lang_pack in TEXTS.values()):
+    for key in MENU_KEYS:
+        if any(pack[key] == clean for pack in TEXTS.values()):
             return key
     return None
 
@@ -277,17 +285,19 @@ def main_menu(user_id: int) -> types.ReplyKeyboardMarkup:
 
 
 def status_label(user_id: int, st: str) -> str:
-    return t(user_id, {"present": "st_present", "absent": "st_absent", "excused": "st_excused"}.get(st, "st_present"))
+    mapping = {"present": "st_present", "absent": "st_absent", "excused": "st_excused"}
+    return t(user_id, mapping.get(st, "st_present"))
 
 
 @bot.message_handler(commands=["start", "lang"])
 def cmd_start(message: types.Message):
+    uid = message.from_user.id if message.from_user else 0
+    logger.info("START from %s", uid)
     track_user(message)
-    uid = message.from_user.id
     bot.send_message(message.chat.id, f"👋 <b>{t(uid, 'welcome')}</b>", reply_markup=lang_kb())
 
 
-@bot.callback_query_handler(func=lambda c: c.data and c.data.startswith("lang:"))
+@bot.callback_query_handler(func=lambda c: bool(c.data and c.data.startswith("lang:")))
 def cb_lang(call: types.CallbackQuery):
     lang = call.data.split(":", 1)[1]
     uid = call.from_user.id
@@ -416,8 +426,8 @@ def build_simple_pdf(lines: list[str]) -> bytes:
     nid = 3
     for p in pages:
         cmds = ["BT", "/F1 9 Tf", "40 790 Td", "13 TL"]
-        for i, l in enumerate(p):
-            cmds.append(f"({esc(l)}) Tj" if i == 0 else f"T* ({esc(l)}) Tj")
+        for i, line in enumerate(p):
+            cmds.append(f"({esc(line)}) Tj" if i == 0 else f"T* ({esc(line)}) Tj")
         cmds.append("ET")
         stream = "\n".join(cmds).encode("latin-1", "replace")
         cid, pid = nid, nid + 1
@@ -494,4 +504,200 @@ def handle_excel_today(message: types.Message):
     pdf_lines = [f"BUGUNGI DAVOMAT HISOBOTI ({today})", ""] + [
         f"{r['group_name']} | {r['full_name']} | {r['parent_phone']} | {r['status']}" for r in rows
     ]
-    bio_pdf
+    bio_pdf = io.BytesIO(build_simple_pdf(pdf_lines))
+    bio_pdf.name = f"davomat_{today}.pdf"
+    bot.send_document(message.chat.id, bio_pdf, caption="📕 PDF varianti")
+
+
+def handle_backup(message: types.Message):
+    if not os.path.exists(DB_PATH):
+        bot.send_message(message.chat.id, "❌ Baza topilmadi.")
+        return
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+            tmp_path = tmp.name
+        with sqlite3.connect(DB_PATH, timeout=30) as src, sqlite3.connect(tmp_path) as dst:
+            src.backup(dst)
+        with open(tmp_path, "rb") as f:
+            bot.send_document(message.chat.id, f, visible_file_name=f"backup_{now_tz().strftime('%Y-%m-%d_%H%M')}.db")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+@bot.callback_query_handler(func=lambda c: True)
+def cb_all(call: types.CallbackQuery):
+    data = call.data or ""
+    uid = call.from_user.id
+    chat_id = call.message.chat.id
+    bot.answer_callback_query(call.id)
+
+    try:
+        if data == "grp_add":
+            msg = bot.send_message(chat_id, "Guruh nomini kiriting:")
+            bot.register_next_step_handler(msg, save_group)
+        elif data == "std_add":
+            msg = bot.send_message(chat_id, "Format: <code>Guruh | Ism Familiya | +998901234567</code>")
+            bot.register_next_step_handler(msg, save_student)
+        elif data.startswith("att_g:"):
+            gid = int(data.split(":", 1)[1])
+            today = now_tz().strftime("%Y-%m-%d")
+            with get_conn() as conn:
+                g = conn.execute("SELECT name FROM groups_tbl WHERE id=?", (gid,)).fetchone()
+                if not g:
+                    bot.send_message(chat_id, "❌ Guruh topilmadi.")
+                    return
+                students = conn.execute(
+                    "SELECT id, full_name FROM students WHERE group_name=? ORDER BY full_name", (g["name"],)
+                ).fetchall()
+            if not students:
+                bot.send_message(chat_id, f"<b>{g['name']}</b> guruhida odam yo'q.")
+                return
+            for s in students[:30]:
+                kb = types.InlineKeyboardMarkup(row_width=3)
+                kb.add(
+                    types.InlineKeyboardButton(t(uid, "st_present"), callback_data=f"mk:{s['id']}:present:{today}"),
+                    types.InlineKeyboardButton(t(uid, "st_absent"), callback_data=f"mk:{s['id']}:absent:{today}"),
+                    types.InlineKeyboardButton(t(uid, "st_excused"), callback_data=f"mk:{s['id']}:excused:{today}"),
+                )
+                bot.send_message(chat_id, f"<b>{s['full_name']}</b> ({g['name']}, {today})", reply_markup=kb)
+        elif data.startswith("mk:"):
+            _, sid_str, st, dt = data.split(":", 3)
+            sid = int(sid_str)
+            with get_conn() as conn:
+                s = conn.execute("SELECT group_name, full_name FROM students WHERE id=?", (sid,)).fetchone()
+                if not s:
+                    return
+                conn.execute(
+                    """
+                    INSERT INTO attendance (group_name, student_id, att_date, status)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(student_id, att_date) DO UPDATE SET status=excluded.status
+                    """,
+                    (s["group_name"], sid, dt, st),
+                )
+                conn.commit()
+            bot.edit_message_text(
+                f"{status_label(uid, st)} — <b>{s['full_name']}</b> ({s['group_name']}, <code>{dt}</code>)",
+                chat_id,
+                call.message.message_id,
+            )
+        elif data == "fix_name":
+            msg = bot.send_message(chat_id, "Format: <code>ID | Yangi Ism Familiya</code>")
+            bot.register_next_step_handler(msg, save_fixed_name)
+        elif data == "fix_phone":
+            msg = bot.send_message(chat_id, "Format: <code>ID | +998901234567</code>")
+            bot.register_next_step_handler(msg, save_fixed_phone)
+        elif data == "fix_lang":
+            bot.send_message(chat_id, "Tilni tanlang:", reply_markup=lang_kb())
+    except Exception as e:
+        logger.exception("Callback xatosi (%s): %s", data, e)
+        bot.send_message(chat_id, "❌ Xatolik yuz berdi, logni tekshiring.")
+
+
+def save_group(message: types.Message):
+    uid = message.from_user.id
+    name = (message.text or "").strip()
+    if not name or detect_menu_key(name):
+        bot.send_message(message.chat.id, "❌ Guruh nomi bo'sh bo'lmasligi kerak.", reply_markup=main_menu(uid))
+        return
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO groups_tbl (name) VALUES (?)", (name,))
+        conn.commit()
+    bot.send_message(message.chat.id, f"✅ Guruh qo'shildi: <b>{name}</b>", reply_markup=main_menu(uid))
+
+
+def save_student(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) < 2:
+        bot.send_message(message.chat.id, "❌ Format: <code>Guruh | Ism Familiya | +998...</code>", reply_markup=main_menu(uid))
+        return
+    grp, name = parts[0], parts[1]
+    phone = parts[2] if len(parts) >= 3 else ""
+    with get_conn() as conn:
+        conn.execute("INSERT OR IGNORE INTO groups_tbl (name) VALUES (?)", (grp,))
+        conn.execute(
+            """
+            INSERT INTO students (group_name, full_name, parent_phone)
+            VALUES (?, ?, ?)
+            ON CONFLICT(group_name, full_name) DO UPDATE SET
+                parent_phone=CASE WHEN excluded.parent_phone != '' THEN excluded.parent_phone ELSE students.parent_phone END
+            """,
+            (grp, name, phone),
+        )
+        conn.commit()
+    bot.send_message(message.chat.id, f"✅ Qo'shildi: <b>{name}</b> ({grp})", reply_markup=main_menu(uid))
+
+
+def save_fixed_name(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1]:
+        bot.send_message(message.chat.id, "❌ Format: <code>ID | Yangi Ism Familiya</code>", reply_markup=main_menu(uid))
+        return
+    with get_conn() as conn:
+        cur = conn.execute("UPDATE students SET full_name=? WHERE id=?", (parts[1], int(parts[0])))
+        conn.commit()
+    bot.send_message(message.chat.id, "✅ Ism yangilandi." if cur.rowcount else "❌ ID topilmadi.", reply_markup=main_menu(uid))
+
+
+def save_fixed_phone(message: types.Message):
+    uid = message.from_user.id
+    parts = [p.strip() for p in (message.text or "").split("|")]
+    if len(parts) != 2 or not parts[0].isdigit():
+        bot.send_message(message.chat.id, "❌ Format: <code>ID | +998901234567</code>", reply_markup=main_menu(uid))
+        return
+    with get_conn() as conn:
+        cur = conn.execute("UPDATE students SET parent_phone=? WHERE id=?", (parts[1], int(parts[0])))
+        conn.commit()
+    bot.send_message(message.chat.id, "✅ Raqam yangilandi." if cur.rowcount else "❌ ID topilmadi.", reply_markup=main_menu(uid))
+
+
+@bot.message_handler(func=lambda m: True)
+def menu_router(message: types.Message):
+    track_user(message)
+    key = detect_menu_key(message.text)
+    if not key:
+        return
+    try:
+        if key == "menu_groups":
+            handle_groups(message)
+        elif key == "menu_att":
+            handle_attendance(message)
+        elif key == "menu_stats":
+            handle_stats(message)
+        elif key == "menu_parents":
+            handle_parents(message)
+        elif key == "menu_settings":
+            handle_settings(message)
+        elif key == "menu_excel":
+            handle_excel_today(message)
+        elif key == "menu_backup":
+            handle_backup(message)
+    except Exception as e:
+        logger.exception("Menyu xatosi (%s): %s", key, e)
+        bot.send_message(message.chat.id, "❌ Amalni bajarishda xatolik yuz berdi.")
+
+
+def run_bot():
+    init_db()
+    try:
+        bot.delete_webhook(drop_pending_updates=True)
+        logger.info("Webhook tozalandi.")
+    except Exception as e:
+        logger.warning("delete_webhook xatosi: %s", e)
+
+    logger.info("POLLING STARTED | DB_PATH=%s", DB_PATH)
+    while True:
+        try:
+            bot.infinity_polling(skip_pending=True, timeout=30, long_polling_timeout=25)
+        except Exception as e:
+            err = str(e)
+            logger.error("Polling xatosi: %s", err)
+            time.sleep(15 if ("409" in err or "Conflict" in err) else 5)
+
+
+if __name__ == "__main__":
+    run_bot()
