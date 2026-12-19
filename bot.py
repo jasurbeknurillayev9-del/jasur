@@ -104,12 +104,11 @@ def today_report(message):
         return
 
     keldi = sum(1 for r in rows if r[2] == "Keldi")
-    kechikdi = sum(1 for r in rows if r[2] == "Kechikdi")
-    sababli = sum(1 for r in rows if r[2] == "Sababli")
-
-    lines = [f"📊 *Bugungi davomat ({today})*", f"Jami: {len(rows)} | ✅ {keldi} | ⏰ {kechikdi} | 📄 {sababli}", ""]
+    kelmadi = sum(1 for r in rows if r[2] == "Kelmadi")
+    sababli = sum(1 for r in rows if r[2] == "Sababli
+    lines = [f"📊 *Bugungi davomat ({today})*", f"Jami: {len(rows)} | ✅ {keldi} | ⏰ {kelmadi} | 📄 {sababli}", ""]
     for grp, name, st, tm in rows:
-        emoji = "✅" if st == "Keldi" else ("⏰" if st == "Kechikdi" else "📄")
+        emoji = "✅" if st == "Keldi" else ("⏰" if st == "Kelmadi" else "📄")
         lines.append(f"{emoji} *{name}* ({grp}) — {st} [{tm}]")
 
     text = "\n".join(lines)
