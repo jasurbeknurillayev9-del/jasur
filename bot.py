@@ -478,6 +478,3 @@ def on_add_stu_grp(call):
     user_states[call.from_user.id] = {"step": "add_student", "gid": gid}
     bot.answer_callback_query(call.id)
     bot.send_message(call.message.chat.id, t(call.from_user.id, "ask_new_name"))
-
-
-@
