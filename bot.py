@@ -209,6 +209,12 @@ def ensure_schema_compat(conn: sqlite3.Connection):
         )
 
     ensure_owner_columns(conn)
+    conn.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_students_owner_grp_name
+        ON students(owner_id, group_name, full_name)
+        """
+    )
 
 
 def init_db():
@@ -1367,16 +1373,23 @@ def save_student_name_only(message: types.Message, owner_id: int, group_name: st
         return
     try:
         with get_conn() as conn:
-            cur = conn.execute(
+            conn.execute(
                 """
-                INSERT INTO students (owner_id, group_name, full_name, parent_phone)
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_students_owner_grp_name
+                ON students(owner_id, group_name, full_name)
+                """
+            )
+            before = conn.total_changes
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO students (owner_id, group_name, full_name, parent_phone)
                 VALUES (?, ?, ?, '')
-                ON CONFLICT(owner_id, group_name, full_name) DO NOTHING
                 """,
                 (owner_id, group_name, name),
             )
             conn.commit()
-        if cur.rowcount == 0:
+            added = (conn.total_changes - before) > 0
+        if not added:
             bot.send_message(
                 message.chat.id,
                 f"⚠️ <b>{name}</b> ({group_name}) guruhida allaqachon bor.",
